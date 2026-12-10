@@ -1,0 +1,225 @@
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Gradle test task + selector, e.g. ':spring-context:test -Dtest.single=DataBinderTests'; empty runs the full :spring-core/:spring-beans/:spring-context test suites"
+        required: false
+        default: ""
+
+jobs:
+  spring-context:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GRADLE_OPTS: "-Xmx2g -XX:MaxPermSize=512m"
+      GRADLE_ARGS: "--stacktrace -I ${{ github.workspace }}/../seal-test-logging.gradle"
+    steps:
+      - uses: actions/checkout@v4
+
+      # Spring Framework 4.1.x is built with JDK 8 (main sources target 1.6, tests 1.8 with -parameters)
+      # and its own Gradle 1.12 wrapper.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: gradle
+
+      - name: Write Gradle test-logging init script
+        shell: bash
+        run: |
+          cat > "${{ github.workspace }}/../seal-test-logging.gradle" <<'EOF'
+          allprojects {
+            tasks.withType(Test) {
+              testLogging {
+                events "failed", "skipped"
+                exceptionFormat "full"
+              }
+              afterSuite { desc, result ->
+                if (desc.className != null) {
+                  println "TEST SUITE ${desc.className}: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped"
+                }
+                if (desc.parent == null) {
+                  println "TEST TOTALS (${project.path}): ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped -> ${result.resultType}"
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Test
+        shell: bash
+        run: |
+          java -version
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            ./gradlew ${{ inputs.test-filter }} $GRADLE_ARGS
+          else
+            ./gradlew :spring-core:test :spring-beans:test :spring-context:test $GRADLE_ARGS
+          fi
+
+      - name: Test results summary and skipped-test reasons
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 - <<'EOF' | tee "${{ github.workspace }}/../seal-test-summary.txt"
+          import glob, os, re, sys
+          import xml.etree.ElementTree as ET
+
+          MODULES = ["spring-core", "spring-beans", "spring-context"]
+          by_fqcn, by_simple = {}, {}
+          for mod in MODULES:
+              root = mod + "/src/test/java/"
+              for path in glob.glob(root + "**/*.java", recursive=True):
+                  text = open(path, encoding="utf-8", errors="replace").read()
+                  fq = path[len(root):-5].replace("/", ".")
+                  by_fqcn[fq] = text
+                  by_simple.setdefault(os.path.basename(path)[:-5], text)
+
+          def source(cls):
+              outer = cls.split("$")[0]
+              return by_fqcn.get(outer) or by_simple.get(outer.split(".")[-1])
+
+          GROUP = re.compile(r"(Assume\.group\([^)]*\)|Assume\.\w+\([^;]*\)|assume\w+\([^;]*\))")
+
+          def ignore_in(window):
+              m = re.search(r"@Ignore\s*(\(\s*\"([^\"]*)\"\s*\))?", window)
+              if not m:
+                  return None
+              if m.group(2):
+                  return "@Ignore: " + m.group(2)
+              c = re.findall(r"//\s*(.+)", window)
+              if c:
+                  return "@Ignore // " + c[-1].strip()
+              doc = re.search(r"/\*\*?(.*?)\*/", window, re.S)
+              if doc:
+                  txt = " ".join(l.strip().lstrip("*").strip() for l in doc.group(1).splitlines()).strip()
+                  return "@Ignore (javadoc: " + txt[:160] + ")"
+              return "@Ignore without message (disabled upstream at v4.1.6.RELEASE)"
+
+          def annotation_window(text, pos):
+              # the annotations/comments directly preceding a declaration, stopping at the previous statement or member
+              lines = text[:pos].split("\n")
+              keep = [lines.pop()]
+              while lines:
+                  s = lines[-1].strip()
+                  if s == "" or s.startswith(("@", "//", "/*", "*")):
+                      keep.append(lines.pop())
+                  else:
+                      break
+              return "\n".join(reversed(keep))
+
+          def method_body(text, method):
+              m = re.search(r"\bvoid\s+" + re.escape(method) + r"\s*\(", text)
+              if not m:
+                  return None, None
+              window = annotation_window(text, m.start())
+              i = text.find("{", m.end())
+              depth, k = 0, i
+              while k < len(text):
+                  if text[k] == "{": depth += 1
+                  elif text[k] == "}":
+                      depth -= 1
+                      if depth == 0: break
+                  k += 1
+              return window, text[i:k]
+
+          def superclass(text, simple):
+              m = re.search(r"class\s+" + re.escape(simple) + r"\b[^{]*?\bextends\s+([\w.]+)", text)
+              return m.group(1).split(".")[-1] if m else None
+
+          def fixture_group(cls_text, simple, seen):
+              # Assume.group(...) or other assumption declared in a fixture (@Before/@BeforeClass/setUp) of the hierarchy
+              while cls_text and simple not in seen:
+                  seen.add(simple)
+                  g = re.search(r"Assume\.group\([^)]*\)", cls_text)
+                  if g:
+                      return g.group(0)
+                  sup = superclass(cls_text, simple)
+                  if not sup:
+                      return None
+                  simple, cls_text = sup, by_simple.get(sup)
+              return None
+
+          def reason(cls, method):
+              simple = cls.split("$")[0].split(".")[-1]
+              text = source(cls)
+              leaf_text, leaf_simple = text, simple
+              seen = set()
+              while text and simple not in seen:
+                  seen.add(simple)
+                  window, body = method_body(text, method)
+                  if window is not None:
+                      r = ignore_in(window)
+                      if r:
+                          return r + ("" if simple == leaf_simple else " (inherited from " + simple + ")")
+                      g = GROUP.search(body or "")
+                      if g:
+                          expr = g.group(1).strip()
+                          if not expr.startswith("Assume.group"):
+                              fg = fixture_group(leaf_text, leaf_simple, set())
+                              if fg:
+                                  return "assumption not met: " + expr + " (fixture " + fg + " not enabled)"
+                          return "assumption not met: " + expr
+                  cm = re.search(r"@Ignore[^\n]*\n(?:\s*@[^\n]*\n)*\s*(?:public\s+)?(?:abstract\s+)?(?:final\s+)?class\s+" + re.escape(simple) + r"\b", text)
+                  if cm:
+                      return "class-level " + ignore_in(cm.group(0))
+                  sup = superclass(text, simple)
+                  if not sup:
+                      break
+                  simple, text = sup, by_simple.get(sup)
+              fg = fixture_group(leaf_text, leaf_simple, set())
+              if fg:
+                  return "assumption not met in test fixture: " + fg
+              return "no @Ignore/assumption found in source"
+
+          totals = dict(suites=0, tests=0, failures=0, errors=0, skipped=0)
+          per_mod = {}
+          groups = {}
+          patched = []
+          PATCHED = ("DataBinderTests", "DefaultMessageCodesResolverTests", "CronSequenceGeneratorTests", "PatternMatchUtilsTests", "BeanWrapperTests")
+          files = sorted(glob.glob("**/build/test-results/**/TEST-*.xml", recursive=True))
+          for f in files:
+              mod = f.split("/")[0]
+              root = ET.parse(f).getroot()
+              pm = per_mod.setdefault(mod, dict(tests=0, failures=0, errors=0, skipped=0))
+              totals["suites"] += 1
+              for k in ("tests", "failures", "errors", "skipped"):
+                  totals[k] += int(root.get(k, 0)); pm[k] += int(root.get(k, 0))
+              if root.get("name", "").split(".")[-1] in PATCHED:
+                  patched.append("PATCHED-PATH SUITE [%s] %s: tests=%s failures=%s errors=%s skipped=%s" % (mod, root.get("name"), root.get("tests"), root.get("failures"), root.get("errors"), root.get("skipped")))
+              for tc in root.iter("testcase"):
+                  if tc.find("skipped") is not None:
+                      r = reason(tc.get("classname"), tc.get("name"))
+                      groups.setdefault((mod, r), []).append(tc.get("classname").split(".")[-1] + "." + tc.get("name"))
+          for line in patched:
+              print(line)
+          for (mod, r), tests in sorted(groups.items()):
+              print("SKIP REASON [%s] (%d tests): %s :: %s" % (mod, len(tests), r, ", ".join(tests)))
+          for mod, pm in sorted(per_mod.items()):
+              print("MODULE SUMMARY [{0}]: tests={1[tests]} failures={1[failures]} errors={1[errors]} skipped={1[skipped]} passed={2}".format(mod, pm, pm["tests"] - pm["failures"] - pm["errors"] - pm["skipped"]))
+          passed = totals["tests"] - totals["failures"] - totals["errors"] - totals["skipped"]
+          print("JUNIT SUMMARY: suites={suites} tests={tests} failures={failures} errors={errors} skipped={skipped}".format(**totals) + " passed=%d" % passed)
+          if not files or totals["failures"] or totals["errors"]:
+              print("TEST RESULT: FAILED (no results or failures/errors present)")
+              sys.exit(1)
+          print("TEST RESULT: ALL EXECUTED TESTS PASSED")
+          EOF
+
+      - name: Build jar
+        shell: bash
+        run: |
+          ./gradlew :spring-context:jar $GRADLE_ARGS
+          ls -l spring-context/build/libs/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spring-context-jar
+          path: spring-context/build/libs/spring-context-4.1.6.RELEASE.jar
+          if-no-files-found: error
+
+      - name: Final summary
+        shell: bash
+        run: |
+          grep -E "^(PATCHED-PATH SUITE|SKIP REASON|MODULE SUMMARY|JUNIT SUMMARY|TEST RESULT)" "${{ github.workspace }}/../seal-test-summary.txt"
+          echo "===== :spring-core:test :spring-beans:test :spring-context:test PASSED, spring-context-4.1.6.RELEASE.jar BUILT ====="

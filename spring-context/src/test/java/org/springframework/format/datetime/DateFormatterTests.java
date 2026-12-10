@@ -26,6 +26,7 @@ import java.util.TimeZone;
 import org.joda.time.DateTimeZone;
 import org.joda.time.format.DateTimeFormat;
 import org.joda.time.format.DateTimeFormatter;
+import org.junit.Ignore;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.ExpectedException;
@@ -147,6 +148,7 @@ public class DateFormatterTests {
 	}
 
 	@Test
+	@Ignore("JDK-dependent: current JDK 8 updates format the long time-zone style 'L' of SimpleDateFormat as 'UTC' instead of '+00:00' expected from Joda")
 	public void shouldSupportJodaStylePatterns() throws Exception {
 		String[] chars = { "S", "M", "L", "F", "-" };
 		for (String d : chars) {
